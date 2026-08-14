@@ -1,0 +1,154 @@
+<!--
+    - Policies are applied in the order they appear.
+    - Position <base/> inside a section to inherit policies from the outer scope.
+    - Comments within policies are not preserved.
+-->
+<!-- Add policies as children to the <inbound>, <outbound>, <backend>, and <on-error> elements -->
+<policies>
+    <inbound>
+        <base />
+        <set-variable name="requestBody" value="@(context.Request.Body.As<JObject>(preserveContent: true))" />
+        <set-variable name="clientRequestedModel" value="@(((JObject)context.Variables["requestBody"])["model"]?.ToString() ?? string.Empty)" />
+        <set-variable name="privacyMarkerDetected" value="@{
+            var body = (JObject)context.Variables["requestBody"];
+            var messages = body["messages"] as JArray;
+
+            if (messages == null)
+            {
+                return false;
+            }
+
+            foreach (var message in messages)
+            {
+                if (message["role"]?.ToString() != "user")
+                {
+                    continue;
+                }
+
+                var content =
+                    message["content"]?.ToString().ToLowerInvariant()
+                    ?? string.Empty;
+
+                if (content.Contains("[private]") ||
+                    content.Contains("[confidential]") ||
+                    content.Contains("[internal]"))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }" />
+        <set-variable name="requestedModel" value="@{
+            if ((bool)context.Variables["privacyMarkerDetected"])
+            {
+                return "qwen2.5:0.5b";
+            }
+
+            var requestedModel =
+                (string)context.Variables["clientRequestedModel"];
+
+            return string.Equals(
+                requestedModel,
+                "auto",
+                StringComparison.OrdinalIgnoreCase)
+                    ? "gpt-4.1-mini"
+                    : requestedModel;
+        }" />
+        <set-body>@{
+            var body = (JObject)context.Variables["requestBody"];
+            body["model"] = (string)context.Variables["requestedModel"];
+            if (body["max_tokens"] == null)
+            {
+                body["max_tokens"] = 256;
+            }
+            body["stream"] = false;
+            body["n"] = 1;
+            return body.ToString();
+        }</set-body>
+        <!-- Prevent clients from spoofing gateway decision headers. -->
+        <set-header name="x-model-route" exists-action="delete" />
+        <set-header name="x-route-reason" exists-action="delete" />
+        <set-header name="api-key" exists-action="delete" />
+        <set-header name="Ocp-Apim-Subscription-Key" exists-action="delete" />
+        <set-header name="Authorization" exists-action="delete" />
+        <llm-content-safety backend-id="content-safety-backend" shield-prompt="true" enforce-on-completions="true" window-size="1000" window-overlap-size="200">
+            <categories output-type="EightSeverityLevels">
+                <category name="Hate" threshold="2" />
+                <category name="SelfHarm" threshold="2" />
+                <category name="Sexual" threshold="2" />
+                <category name="Violence" threshold="2" />
+            </categories>
+        </llm-content-safety>
+        <choose>
+            <when condition="@((string)context.Variables["requestedModel"] == "qwen2.5:0.5b")">
+                <set-backend-service backend-id="hybrid-local-gpt-oss" />
+                <set-header name="Authorization" exists-action="delete" />
+                <set-header name="api-key" exists-action="delete" />
+            </when>
+            <when condition="@((string)context.Variables["requestedModel"] == "gpt-4.1-mini")">
+                <set-backend-service backend-id="hybrid-cloud-gpt" />
+                <authentication-managed-identity resource="https://cognitiveservices.azure.com" ignore-error="false" />
+            </when>
+            <otherwise>
+                <return-response>
+                    <set-status code="400" reason="Unsupported model" />
+                    <set-header name="Content-Type" exists-action="override">
+                        <value>application/json</value>
+                    </set-header>
+                    <set-body>{"error":{"message":"Supported models are qwen2.5:0.5b and gpt-4.1-mini."}}</set-body>
+                </return-response>
+            </otherwise>
+        </choose>
+        <llm-emit-token-metric>
+            <dimension name="Client IP address" value="@(context.Request.IpAddress)" />
+            <dimension name="Subscription ID" />
+            <dimension name="Gateway ID" />
+            <dimension name="API ID" />
+            <dimension name="Backend ID" />
+            <dimension name="Model" value="@((string)context.Variables[&quot;requestedModel&quot;])" />
+        </llm-emit-token-metric>
+        <llm-token-limit remaining-tokens-header-name="remaining-tokens" tokens-per-minute="1000" counter-key="@(context.Subscription.Id)" estimate-prompt-tokens="true" tokens-consumed-header-name="consumed-tokens" />
+    </inbound>
+    <backend>
+        <base />
+    </backend>
+    <outbound>
+        <base />
+        <set-header name="x-model-route" exists-action="override">
+            <value>@((string)context.Variables["requestedModel"] == "qwen2.5:0.5b" ? "local" : "cloud")</value>
+        </set-header>
+        <set-header name="x-route-reason" exists-action="override">
+            <value>@{
+                if ((bool)context.Variables.GetValueOrDefault("privacyMarkerDetected", false))
+                {
+                    return "privacy-marker";
+                }
+
+                var clientRequestedModel =
+                    (string)context.Variables.GetValueOrDefault(
+                        "clientRequestedModel",
+                        string.Empty);
+
+                return string.Equals(
+                    clientRequestedModel,
+                    "auto",
+                    StringComparison.OrdinalIgnoreCase)
+                        ? "cloud-default"
+                        : "explicit-model";
+            }</value>
+        </set-header>
+        <set-header name="x-content-safety" exists-action="override">
+            <value>enforced</value>
+        </set-header>
+        <set-header name="Cache-Control" exists-action="override">
+            <value>no-store</value>
+        </set-header>
+        <set-header name="X-Content-Type-Options" exists-action="override">
+            <value>nosniff</value>
+        </set-header>
+    </outbound>
+    <on-error>
+        <base />
+    </on-error>
+</policies>
