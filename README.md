@@ -54,9 +54,9 @@ The implemented solution demonstrates the core capabilities required to operate 
 | Cloud model access | Routes cloud requests to the deployed Azure GPT model. | Add more Azure model backends and select them through APIM policy. |
 | Deterministic model routing | Selects the local or cloud backend from the request without an agent or routing model. | Extend the policy with additional approved models or data-classification rules. |
 | Client authentication | Requires an APIM subscription key in the `api-key` header. | Add `validate-azure-ad-token` and validate scopes or app roles for Microsoft Entra bearer-token authentication and permission-based authorization. See [Authenticate and authorize access to LLM APIs using APIM](https://learn.microsoft.com/azure/api-management/api-management-authenticate-authorize-ai-apis). |
-| Backend authentication | Uses the APIM system-assigned managed identity for Azure GPT and Azure AI Content Safety, so backend API keys are not stored in policy. | Assign the managed identity the required least-privilege roles for each additional Azure backend. |
+| Backend authentication | Uses APIM's managed identity on the managed gateway and a federated workload identity on the AKS self-hosted gateway, without backend API keys in policy. | Assign the appropriate gateway identity the required least-privilege roles for each additional Azure backend. |
 | Token governance | Enforces token-per-minute limits and returns HTTP 429 when the limit is exceeded. | Apply different limits by subscription, product, model, or other policy dimensions. |
-| Token metrics | Includes `llm-emit-token-metric` configuration for Application Insights. | Enable `metrics: true` on the current API diagnostic and confirm new records in `AppMetrics`. |
+| Token metrics | Includes `llm-emit-token-metric` configuration for Application Insights; the Bicep deployment enables custom metrics with dimensions. | For manual deployments, enable custom-metric dimensions in Application Insights and `metrics: true` on the API diagnostic; confirm new records in `AppMetrics`. |
 | Content safety | Applies Azure AI Content Safety to requests and responses for both local and cloud routes; blocked content returns HTTP 403. | Adjust categories and thresholds to the customer's governance requirements. |
 | Local content guardrail | Not included in the current deployment. | Deploy an approved open-weight moderation model inside the private environment and invoke it from APIM before model routing when content must not leave that environment. |
 | Observability | Exports native self-hosted gateway metrics through OpenTelemetry and records API telemetry in Application Insights. | Instrument the client or application and add Collector log and trace pipelines when end-to-end OpenTelemetry logs and traces are required. |
@@ -66,12 +66,21 @@ The current implementation runs on Azure-hosted AKS and uses CPU-hosted Qwen for
 > [!NOTE]
 > **Optional MCP extension:** This implementation is intentionally model-level and does not require an agent or MCP server. If future applications need governed tool access, APIM can expose APIs as MCP servers and secure MCP traffic using authentication and authorization policies. See [MCP server overview](https://learn.microsoft.com/azure/api-management/mcp-server-overview) and [Secure access to MCP servers](https://learn.microsoft.com/azure/api-management/secure-mcp-servers).
 
+## Automated deployment with Bicep
+
+The [Bicep deployment guide](infra/README.md) recreates the documented CPU Qwen/Azure GPT solution in a **new resource group**, including the configuration visible in the screenshots. It provisions AKS and its node pools, APIM and API policies, AI Services/model deployment, Content Safety, identities/RBAC, and monitoring. A companion PowerShell helper installs Ollama, the OTel Collector and the gateway.
+
+Start with `infra\main.bicepparam` and follow the guide's preview, deployment and workload-installation commands. Review costs and quota first. The default gateway service is cluster-internal; public exposure is opt-in. The original screenshot environment is not modified or imported, and no CI/CD pipeline is configured.
+
+The sections below retain the manual setup walkthrough.
+
 ## Prerequisites
 
 Required:
 
 - An APIM Developer or Premium instance supporting the self-hosted gateway and required AI policies.
 - An existing AKS cluster.
+- AKS OIDC/workload identity enabled, a federated identity for the gateway service account, and the configuration/backend RBAC assignments described in [Enable self-hosted gateway workload identity](https://learn.microsoft.com/azure/api-management/self-hosted-gateway-enable-workload-identity). The Bicep path creates these automatically.
 - Azure Cloud Shell or another environment with `kubectl` and Helm 3.
 - An Azure AI Services or Azure OpenAI resource with a deployed model.
 - An Azure AI Content Safety resource.
@@ -109,13 +118,15 @@ Do not perform the two Microsoft Learn articles as two independent gateway deplo
 2. Enable the APIM service's system-assigned managed identity under **Security > Managed identities**.
 3. Open **Deployment and infrastructure > Self-hosted gateways > Add**.
    ![Add an APIM self-hosted gateway registration](screenshots/01-apim-add-self-hosted-gateway.png)
-4. Name the registration (`seflhost-gateway` in this example), select the APIs it may serve, and create it.
+4. Name the registration (`selfhost-gateway` in this example), select the APIs it may serve, and create it.
 5. Open the new gateway and select **Deployment**.
 6. Record the **Configuration URL**.
-7. Generate a short-lived gateway access token and retain it only for this installation. This token authenticates the
+7. For token-based configuration authentication, generate a short-lived gateway access token and retain it only for that installation. This token authenticates the
    gateway runtime to the APIM configuration endpoint; it is unrelated to the API subscription key or caller Entra
    token.
     ![APIM self-hosted gateway deployment configuration and token](screenshots/02-apim-gateway-deployment-token.png)
+
+The workload-identity Helm installation below does not use this token. Complete its federated identity and RBAC prerequisites first; the screenshot's token is not a reusable deployment credential.
 
 Do not apply the generated `<gateway-name>.yml` file under Kubernetes when following this combined flow. The generated file is useful for the basic AKS article ([Deploy a self-hosted gateway to AKS](https://learn.microsoft.com/azure/api-management/how-to-deploy-self-hosted-gateway-azure-kubernetes-service)), but the Helm deployment below adds OpenTelemetry during the same gateway installation.
 
@@ -179,12 +190,12 @@ helm repo add azure-apim-gateway https://azure.github.io/api-management-self-hos
 helm repo update
 ```
 
-Set the two values copied from the APIM **Deployment** page in the current Cloud Shell session:
+Set the gateway registration/configuration values and the client ID of its federated workload identity in the current Cloud Shell session. The identity's federated subject must match namespace `apim-gateway` and service account `apim-gateway-workload-identity`:
 
 ```bash
 read -p "APIM gateway configuration URL: " APIM_GATEWAY_CONFIGURATION_URL
-read -s -p "APIM gateway access token: " APIM_GATEWAY_TOKEN
-echo
+read -p "APIM gateway registration name: " APIM_GATEWAY_NAME
+read -p "Gateway workload identity client ID: " APIM_GATEWAY_IDENTITY_CLIENT_ID
 ```
 
 Install the gateway and enable native OTel metrics in the same command:
@@ -194,16 +205,18 @@ helm upgrade --install azure-api-management-gateway \
   azure-apim-gateway/azure-api-management-gateway \
   --namespace apim-gateway \
   --create-namespace \
+  --set-string gateway.name="$APIM_GATEWAY_NAME" \
   --set-string gateway.configuration.uri="$APIM_GATEWAY_CONFIGURATION_URL" \
-  --set-string gateway.auth.key="$APIM_GATEWAY_TOKEN" \
+  --set gateway.auth.type=WorkloadIdentity \
+  --set-string gateway.auth.azureAd.app.id="$APIM_GATEWAY_IDENTITY_CLIENT_ID" \
+  --set serviceAccount.name=apim-gateway-workload-identity \
+  --set secret.createSecret=false \
   --set observability.opentelemetry.enabled=true \
   --set observability.opentelemetry.collector.uri="http://opentelemetry-collector.observability.svc.cluster.local:4317" \
-  --set service.type=LoadBalancer
-
-unset APIM_GATEWAY_TOKEN
+  --set service.type=ClusterIP
 ```
 
-For a private deployment, replace the public load balancer with the approved internal load-balancer configuration. Deploy the gateway to its dedicated user node pool when node-pool isolation is part of the design.
+The default above keeps the service cluster-internal. Use an approved internal load balancer or explicitly configure public exposure and trusted TLS when needed. Deploy the gateway to its dedicated user node pool when node-pool isolation is part of the design. The Bicep workload helper sets this node selector.
 
 The gateway container must have outbound HTTPS access to:
 
@@ -268,15 +281,15 @@ Record the OpenAI-compatible resource endpoint:
 https://<resource-name>.cognitiveservices.azure.com/openai/v1
 ```
 
-Assign APIM's managed identity the least-privileged role required to invoke the model, such as `Cognitive Services OpenAI User`, at the AI resource scope.
+Assign the gateway workload identity `Cognitive Services OpenAI User` at the AI resource scope. If using the managed APIM gateway too, assign the same role to APIM's managed identity.
 
 The APIM cloud backend uses the resource endpoint and authenticates with:
 
 ```xml
-<authentication-managed-identity resource="https://cognitiveservices.azure.com" />
+<authentication-managed-identity resource="https://cognitiveservices.azure.com" authentication-provider="WorkloadIdentity" />
 ```
 
-Do not store an Azure OpenAI API key in the APIM policy.
+The shared policy selects this provider for self-hosted gateways and the built-in identity provider for managed gateways. Do not store an Azure OpenAI API key in the APIM policy.
 
 ## 4. Deploy the local CPU model
 
@@ -395,7 +408,7 @@ In the Azure portal:
 ![Assign Cognitive Services User to the APIM managed identity](screenshots/08-content-safety-role-assignment.png)
 
 > [!NOTE]
-> Do not put a Content Safety key in the APIM policy or forward a client credential to the service. APIM authenticates with its managed identity and requests a token for the audience `https://cognitiveservices.azure.com`.
+> For the self-hosted runtime, also assign Cognitive Services User to the gateway workload identity. APIM's system identity is not available inside an AKS pod. Do not put a Content Safety key in policy or forward a client credential. The token audience is `https://cognitiveservices.azure.com`. Validate native Content Safety backend identity support on the selected gateway release as described in the Bicep guide.
 
 ## 6. Configure APIM API and Backends
 ### 6.1 Import the language model API

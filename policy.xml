@@ -7,10 +7,10 @@
 <policies>
     <inbound>
         <base />
-        <set-variable name="requestBody" value="@(context.Request.Body.As<JObject>(preserveContent: true))" />
-        <set-variable name="clientRequestedModel" value="@(((JObject)context.Variables["requestBody"])["model"]?.ToString() ?? string.Empty)" />
-        <set-variable name="privacyMarkerDetected" value="@{
-            var body = (JObject)context.Variables["requestBody"];
+        <set-variable name="requestBody" value="@(context.Request.Body.As&lt;string&gt;(preserveContent: true))" />
+        <set-variable name="clientRequestedModel" value='@(JObject.Parse((string)context.Variables["requestBody"])["model"]?.ToString() ?? string.Empty)' />
+        <set-variable name="privacyMarkerDetected" value='@{
+            var body = JObject.Parse((string)context.Variables["requestBody"]);
             var messages = body["messages"] as JArray;
 
             if (messages == null)
@@ -38,8 +38,8 @@
             }
 
             return false;
-        }" />
-        <set-variable name="requestedModel" value="@{
+        }' />
+        <set-variable name="requestedModel" value='@{
             if ((bool)context.Variables["privacyMarkerDetected"])
             {
                 return "qwen2.5:0.5b";
@@ -54,9 +54,9 @@
                 StringComparison.OrdinalIgnoreCase)
                     ? "gpt-4.1-mini"
                     : requestedModel;
-        }" />
+        }' />
         <set-body>@{
-            var body = (JObject)context.Variables["requestBody"];
+            var body = JObject.Parse((string)context.Variables["requestBody"]);
             body["model"] = (string)context.Variables["requestedModel"];
             if (body["max_tokens"] == null)
             {
@@ -72,6 +72,7 @@
         <set-header name="api-key" exists-action="delete" />
         <set-header name="Ocp-Apim-Subscription-Key" exists-action="delete" />
         <set-header name="Authorization" exists-action="delete" />
+        <set-query-parameter name="subscription-key" exists-action="delete" />
         <llm-content-safety backend-id="content-safety-backend" shield-prompt="true" enforce-on-completions="true" window-size="1000" window-overlap-size="200">
             <categories output-type="EightSeverityLevels">
                 <category name="Hate" threshold="2" />
@@ -81,14 +82,21 @@
             </categories>
         </llm-content-safety>
         <choose>
-            <when condition="@((string)context.Variables["requestedModel"] == "qwen2.5:0.5b")">
+            <when condition='@((string)context.Variables["requestedModel"] == "qwen2.5:0.5b")'>
                 <set-backend-service backend-id="hybrid-local-gpt-oss" />
                 <set-header name="Authorization" exists-action="delete" />
                 <set-header name="api-key" exists-action="delete" />
             </when>
-            <when condition="@((string)context.Variables["requestedModel"] == "gpt-4.1-mini")">
+            <when condition='@((string)context.Variables["requestedModel"] == "gpt-4.1-mini")'>
                 <set-backend-service backend-id="hybrid-cloud-gpt" />
-                <authentication-managed-identity resource="https://cognitiveservices.azure.com" ignore-error="false" />
+                <choose>
+                    <when condition="@(context.Deployment.Gateway.IsManaged)">
+                        <authentication-managed-identity resource="https://cognitiveservices.azure.com" ignore-error="false" />
+                    </when>
+                    <otherwise>
+                        <authentication-managed-identity resource="https://cognitiveservices.azure.com" authentication-provider="WorkloadIdentity" ignore-error="false" />
+                    </otherwise>
+                </choose>
             </when>
             <otherwise>
                 <return-response>
@@ -101,7 +109,6 @@
             </otherwise>
         </choose>
         <llm-emit-token-metric>
-            <dimension name="Client IP address" value="@(context.Request.IpAddress)" />
             <dimension name="Subscription ID" />
             <dimension name="Gateway ID" />
             <dimension name="API ID" />
